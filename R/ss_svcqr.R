@@ -254,9 +254,50 @@ project_D_centered <- function(v, D_vec, components_list) {
   )
 }
 
-.solve_centered_system <- function(A, b, C, ridge) {
+.make_centered_solver <- function(A, C, ridge) {
+  n <- nrow(A)
+  m <- ncol(C)
+  if (m == 0L) {
+    A_dg <- methods::as(A, "generalMatrix")
+    factor <- tryCatch(Matrix::lu(A_dg), error = function(e) NULL)
+    if (is.null(factor)) {
+      A_dg <- methods::as(A + ridge * .sparse_diagonal(n, 1), "generalMatrix")
+      factor <- Matrix::lu(A_dg)
+    }
+    return(list(type = "unconstrained", n = n, m = 0L, A = A_dg, factor = factor))
+  }
+
+  zero_block <- Matrix::sparseMatrix(
+    i = integer(0),
+    j = integer(0),
+    x = numeric(0),
+    dims = c(m, m)
+  )
+  kkt <- rbind(cbind(A, C), cbind(Matrix::t(C), zero_block))
+  kkt <- methods::as(kkt, "generalMatrix")
+  factor <- tryCatch(Matrix::lu(kkt), error = function(e) NULL)
+  if (is.null(factor)) {
+    A_ridge <- A + ridge * .sparse_diagonal(n, 1)
+    kkt <- rbind(cbind(A_ridge, C), cbind(Matrix::t(C), zero_block))
+    kkt <- methods::as(kkt, "generalMatrix")
+    factor <- Matrix::lu(kkt)
+  }
+  list(type = "constrained", n = n, m = m, kkt = kkt, factor = factor)
+}
+
+.solve_centered_system <- function(A, b, C, ridge, solver = NULL) {
   n <- length(b)
   m <- ncol(C)
+  if (!is.null(solver)) {
+    rhs <- if (solver$m == 0L) b else c(b, rep(0, solver$m))
+    sol <- tryCatch(
+      Matrix::solve(solver$factor, rhs),
+      error = function(e) NULL
+    )
+    if (!is.null(sol)) {
+      return(as.numeric(sol[seq_len(solver$n)]))
+    }
+  }
   if (m == 0L) {
     return(as.numeric(Matrix::solve(A, b)))
   }
@@ -285,6 +326,22 @@ project_D_centered <- function(v, D_vec, components_list) {
   as.numeric(sol[seq_len(n)])
 }
 
+.remove_constraint_normal <- function(g, C) {
+  g <- as.numeric(g)
+  if (ncol(C) == 0L) {
+    return(g)
+  }
+  gram <- Matrix::crossprod(C)
+  rhs <- -as.numeric(Matrix::t(C) %*% g)
+  mu <- tryCatch(
+    Matrix::solve(gram, rhs),
+    error = function(e) {
+      Matrix::solve(gram + .Machine$double.eps * .sparse_diagonal(ncol(C), 1), rhs)
+    }
+  )
+  as.numeric(g + C %*% mu)
+}
+
 prox_check <- function(v, gamma, tau) {
   pmin(pmax(v - gamma * tau, 0), v + gamma * (1 - tau))
 }
@@ -307,6 +364,7 @@ ss_svcqr <- function(y,
                      k_nn = 10L,
                      w = NULL,
                      control = list(),
+                     start = NULL,
                      graph_normalized = TRUE,
                      graph_symmetrize = c("union", "mutual"),
                      graph_sigma = NULL) {
@@ -401,6 +459,40 @@ ss_svcqr <- function(y,
   u_dual <- rep(0, n)
   v_dual <- matrix(0, nrow = n, ncol = p)
 
+  if (!is.null(start)) {
+    if (!is.list(start)) {
+      stop("start must be a list or sssvcqr object.", call. = FALSE)
+    }
+    if (!is.null(start$alpha) && length(start$alpha) == q) {
+      alpha <- as.numeric(start$alpha)
+    }
+    if (!is.null(start$beta_G) && length(start$beta_G) == p) {
+      beta_G <- as.numeric(start$beta_G)
+    }
+    if (!is.null(start$delta) && identical(dim(as.matrix(start$delta)), c(n, p))) {
+      delta <- as.matrix(start$delta)
+      storage.mode(delta) <- "double"
+      z <- delta
+    }
+    if (!is.null(start$admm_residual) && length(start$admm_residual) == n) {
+      s <- as.numeric(start$admm_residual)
+    } else {
+      Z_alpha_start <- if (q > 0L) as.numeric(Z %*% alpha) else rep(0, n)
+      s <- y - Z_alpha_start - as.numeric(X %*% beta_G) - rowSums(X * delta)
+    }
+    if (is.list(start$dual) &&
+        !is.null(start$dual$residual) &&
+        length(start$dual$residual) == n) {
+      u_dual <- as.numeric(start$dual$residual)
+    }
+    if (is.list(start$dual) &&
+        !is.null(start$dual$group) &&
+        identical(dim(as.matrix(start$dual$group)), c(n, p))) {
+      v_dual <- as.matrix(start$dual$group)
+      storage.mode(v_dual) <- "double"
+    }
+  }
+
   G <- cbind(Z, X)
   GtG <- crossprod(G)
   L_cholesky <- tryCatch(
@@ -409,11 +501,13 @@ ss_svcqr <- function(y,
   )
 
   Aj_list <- vector("list", p)
+  centered_solvers <- vector("list", p)
   for (j in seq_len(p)) {
     A_j <- 2 * lambda2 * L_sym +
       ctrl$rho_s * .sparse_diagonal(n, X[, j]^2) +
       ctrl$rho_z * .sparse_diagonal(n, 1)
     Aj_list[[j]] <- Matrix::drop0(methods::as(A_j, "dsCMatrix"))
+    centered_solvers[[j]] <- .make_centered_solver(Aj_list[[j]], C_center, ctrl$ridge)
   }
 
   history <- list(
@@ -452,7 +546,10 @@ ss_svcqr <- function(y,
       resid_j <- y - Z_alpha - X_beta_G - X_delta_minus_j - s + u_dual
       b_j <- ctrl$rho_s * (X[, j] * resid_j) + ctrl$rho_z * (z[, j] - v_dual[, j])
 
-      delta[, j] <- .solve_centered_system(Aj_list[[j]], b_j, C_center, ctrl$ridge)
+      delta[, j] <- .solve_centered_system(
+        Aj_list[[j]], b_j, C_center, ctrl$ridge,
+        solver = centered_solvers[[j]]
+      )
       X_delta_all <- X_delta_minus_j + X[, j] * delta[, j]
 
       z[, j] <- group_shrink(delta[, j] + v_dual[, j], lambda1 * w[j] / ctrl$rho_z)
@@ -519,6 +616,7 @@ ss_svcqr <- function(y,
     beta_spatial = beta_spatial,
     fitted.values = fitted_values,
     residuals = y - fitted_values,
+    admm_residual = s,
     tau = tau,
     lambda1 = lambda1,
     lambda2 = lambda2,
@@ -526,6 +624,12 @@ ss_svcqr <- function(y,
     iterations = iter,
     converged = converged,
     convergence_history = history,
+    dual = list(
+      residual = u_dual,
+      group = v_dual,
+      rho_s = ctrl$rho_s,
+      rho_z = ctrl$rho_z
+    ),
     graph = list(
       k = graph_data$k,
       sigma = graph_data$sigma,
@@ -542,14 +646,104 @@ ss_svcqr <- function(y,
   out
 }
 
+.idw_delta <- function(object, unew, k) {
+  k <- max(1L, min(as.integer(k), nrow(object$u)))
+  nn <- FNN::get.knnx(data = object$u, query = unew, k = k)
+  if (k == 1L) {
+    idx <- nn$nn.index[, 1L]
+    return(object$delta[idx, , drop = FALSE])
+  }
+  weights <- 1 / pmax(nn$nn.dist, .Machine$double.eps)
+  weights <- weights / rowSums(weights)
+  delta_new <- matrix(0, nrow = nrow(unew), ncol = object$p)
+  for (i in seq_len(nrow(unew))) {
+    delta_new[i, ] <- colSums(object$delta[nn$nn.index[i, ], , drop = FALSE] * weights[i, ])
+  }
+  delta_new
+}
+
+.harmonic_delta <- function(object, unew, k, ridge = 1e-8) {
+  n_train <- nrow(object$u)
+  n_new <- nrow(unew)
+  coords_all <- rbind(object$u, unew)
+  graph <- build_graph_laplacian(
+    coords_all,
+    k = max(1L, min(as.integer(k), n_train + n_new - 1L)),
+    normalized = object$graph$normalized,
+    symmetrize = object$graph$symmetrize,
+    sigma = object$graph$sigma
+  )
+  idx_train <- seq_len(n_train)
+  idx_new <- n_train + seq_len(n_new)
+  L_uu <- graph$L[idx_new, idx_new, drop = FALSE]
+  L_ut <- graph$L[idx_new, idx_train, drop = FALSE]
+  rhs <- -L_ut %*% object$delta
+  L_uu <- methods::as(L_uu + ridge * .sparse_diagonal(n_new, 1), "generalMatrix")
+  delta_new <- tryCatch(
+    as.matrix(Matrix::solve(Matrix::lu(L_uu), rhs)),
+    error = function(e) NULL
+  )
+  if (is.null(delta_new) || anyNA(delta_new) || any(!is.finite(delta_new))) {
+    delta_new <- .idw_delta(object, unew, min(k, n_train))
+  }
+  delta_new
+}
+
+.spline_delta <- function(object, unew, spline_k = NULL) {
+  if (!requireNamespace("mgcv", quietly = TRUE)) {
+    stop("method = 'spline' requires the optional mgcv package.", call. = FALSE)
+  }
+  n_train <- nrow(object$u)
+  n_new <- nrow(unew)
+  basis_k <- if (is.null(spline_k)) {
+    max(5L, min(30L, floor(n_train / 4L)))
+  } else {
+    as.integer(spline_k)
+  }
+  if (length(basis_k) != 1L || is.na(basis_k) || basis_k < 5L) {
+    stop("spline_k must be NULL or an integer at least 5.", call. = FALSE)
+  }
+  basis_k <- max(5L, min(basis_k, n_train - 1L))
+
+  train_df <- data.frame(
+    u1 = object$u[, 1L],
+    u2 = object$u[, 2L]
+  )
+  new_df <- data.frame(
+    u1 = unew[, 1L],
+    u2 = unew[, 2L]
+  )
+  delta_new <- matrix(0, nrow = n_new, ncol = object$p)
+
+  for (j in seq_len(object$p)) {
+    if (sqrt(sum(object$delta[, j]^2)) < 1e-10) {
+      next
+    }
+    train_df$delta <- object$delta[, j]
+    gam_fit <- tryCatch(
+      mgcv::gam(delta ~ s(u1, u2, k = basis_k), data = train_df, method = "REML"),
+      error = function(e) NULL
+    )
+    if (is.null(gam_fit)) {
+      delta_new[, j] <- .idw_delta(object, unew, min(8L, n_train))[, j]
+    } else {
+      delta_new[, j] <- as.numeric(stats::predict(gam_fit, newdata = new_df))
+    }
+  }
+  delta_new
+}
+
 predict.sssvcqr <- function(object,
                             Znew = NULL,
                             Xnew = NULL,
                             unew = NULL,
                             k = 1L,
+                            method = c("auto", "nearest", "idw", "harmonic", "spline"),
+                            spline_k = NULL,
                             type = c("response", "coefficients"),
                             ...) {
   type <- match.arg(type)
+  method <- match.arg(method)
   if (is.null(Xnew)) {
     if (type == "coefficients") {
       return(object$beta_spatial)
@@ -582,17 +776,19 @@ predict.sssvcqr <- function(object,
       stop("k must be a positive finite scalar.", call. = FALSE)
     }
     k <- max(1L, min(as.integer(k), nrow(object$u)))
-    nn <- FNN::get.knnx(data = object$u, query = unew, k = k)
-    if (k == 1L) {
-      idx <- nn$nn.index[, 1L]
-      delta_new <- object$delta[idx, , drop = FALSE]
+    method_use <- if (method == "auto") {
+      if (k == 1L) "nearest" else "idw"
     } else {
-      weights <- 1 / pmax(nn$nn.dist, .Machine$double.eps)
-      weights <- weights / rowSums(weights)
-      delta_new <- matrix(0, nrow = n_new, ncol = object$p)
-      for (i in seq_len(n_new)) {
-        delta_new[i, ] <- colSums(object$delta[nn$nn.index[i, ], , drop = FALSE] * weights[i, ])
-      }
+      method
+    }
+    delta_new <- if (method_use == "harmonic") {
+      .harmonic_delta(object, unew, k)
+    } else if (method_use == "spline") {
+      .spline_delta(object, unew, spline_k = spline_k)
+    } else if (method_use == "nearest") {
+      .idw_delta(object, unew, 1L)
+    } else {
+      .idw_delta(object, unew, k)
     }
   }
 
@@ -620,8 +816,8 @@ coef.sssvcqr <- function(object, ...) {
   usr <- graphics::par("usr")
   x_span <- diff(usr[1:2])
   y_span <- diff(usr[3:4])
-  xleft <- usr[2] + 0.05 * x_span
-  xright <- usr[2] + 0.08 * x_span
+  xleft <- usr[2] + 0.035 * x_span
+  xright <- usr[2] + 0.065 * x_span
   ybottom <- usr[3] + 0.12 * y_span
   ytop <- usr[4] - 0.12 * y_span
   y_breaks <- seq(ybottom, ytop, length.out = length(pal) + 1L)
@@ -655,19 +851,47 @@ coef.sssvcqr <- function(object, ...) {
   graphics::segments(
     x0 = xright,
     y0 = tick_y,
-    x1 = xright + 0.012 * x_span,
+    x1 = xright + 0.014 * x_span,
     y1 = tick_y,
     col = "grey30"
   )
   graphics::text(
-    x = xright + 0.018 * x_span,
+    x = xright + 0.022 * x_span,
     y = tick_y,
     labels = format(signif(tick_values, 4), trim = TRUE),
     adj = c(0, 0.5),
-    cex = 0.75
+    cex = 0.9
   )
-  graphics::mtext(label, side = 4L, line = 3.1, cex = 0.8)
+  graphics::mtext(label, side = 4L, line = 4.7, cex = 0.9)
   invisible(NULL)
+}
+
+.idw_surface_grid <- function(coords, values, grid_n = 120L, k = 12L) {
+  ok <- stats::complete.cases(coords, values)
+  coords <- coords[ok, , drop = FALSE]
+  values <- values[ok]
+  if (nrow(coords) < 3L) {
+    return(NULL)
+  }
+  x_range <- range(coords[, 1L])
+  y_range <- range(coords[, 2L])
+  if (diff(x_range) <= 0 || diff(y_range) <= 0) {
+    return(NULL)
+  }
+  grid_n <- as.integer(max(20L, grid_n))
+  k <- as.integer(min(max(1L, k), nrow(coords)))
+  x_seq <- seq(x_range[1L], x_range[2L], length.out = grid_n)
+  y_seq <- seq(y_range[1L], y_range[2L], length.out = grid_n)
+  grid_xy <- as.matrix(expand.grid(x_seq, y_seq))
+  nn <- FNN::get.knnx(coords, grid_xy, k = k)
+  weights <- 1 / pmax(nn$nn.dist, .Machine$double.eps)^2
+  weights <- weights / rowSums(weights)
+  z <- rowSums(matrix(values[nn$nn.index], nrow = nrow(grid_xy)) * weights)
+  list(
+    x = x_seq,
+    y = y_seq,
+    z = matrix(z, nrow = length(x_seq), ncol = length(y_seq))
+  )
 }
 
 plot.sssvcqr <- function(x,
@@ -727,27 +951,52 @@ plot.sssvcqr <- function(x,
   if (!all(is.finite(value_range))) {
     stop("plot values must contain at least one finite value.", call. = FALSE)
   }
-  if (diff(value_range) == 0) {
-    col_id <- rep(50L, length(values))
-  } else {
-    col_id <- pmax(1L, pmin(100L, floor(1 + 99 * (values - value_range[1]) / diff(value_range))))
+  zlim <- value_range
+  if (diff(zlim) == 0) {
+    pad <- max(1, abs(zlim[1L])) * 0.05
+    zlim <- zlim + c(-pad, pad)
   }
   old_mar <- graphics::par("mar")
   old_xpd <- graphics::par("xpd")
   on.exit(graphics::par(mar = old_mar, xpd = old_xpd), add = TRUE)
   new_mar <- old_mar
-  new_mar[4L] <- max(new_mar[4L], 5.1)
+  new_mar[4L] <- max(new_mar[4L], 7.2)
   graphics::par(mar = new_mar)
-  graphics::plot(
-    coords[, 1L], coords[, 2L],
-    col = pal[col_id],
-    pch = 19,
-    xlab = "Coordinate 1",
-    ylab = "Coordinate 2",
-    main = main,
-    ...
-  )
-  .add_value_colorbar(pal, value_range, colorbar_label)
+  surface <- .idw_surface_grid(coords, values)
+  if (is.null(surface)) {
+    graphics::plot(
+      coords[, 1L], coords[, 2L],
+      col = "#4D4D4D",
+      pch = 19,
+      xlab = "Coordinate 1",
+      ylab = "Coordinate 2",
+      main = main,
+      ...
+    )
+  } else {
+    graphics::plot(
+      range(surface$x), range(surface$y),
+      type = "n",
+      xlab = "Coordinate 1",
+      ylab = "Coordinate 2",
+      main = main,
+      xaxs = "i",
+      yaxs = "i",
+      ...
+    )
+    graphics::image(surface$x, surface$y, surface$z,
+      add = TRUE, col = pal, zlim = zlim, useRaster = TRUE)
+    graphics::contour(surface$x, surface$y, surface$z,
+      add = TRUE, drawlabels = FALSE,
+      col = grDevices::adjustcolor("white", 0.55), lwd = 0.5)
+    graphics::points(coords[, 1L], coords[, 2L],
+      pch = 21, cex = 0.35,
+      bg = grDevices::adjustcolor("white", 0.55),
+      col = grDevices::adjustcolor("grey20", 0.45),
+      lwd = 0.3)
+    graphics::box()
+  }
+  .add_value_colorbar(pal, zlim, colorbar_label)
   invisible(x)
 }
 
@@ -803,6 +1052,7 @@ cv_ss_svcqr <- function(y,
                         lambda1_seq,
                         lambda2_seq,
                         k_nn = 10L,
+                        k_nn_seq = NULL,
                         K_folds = 5L,
                         folds = NULL,
                         adaptive_weights = TRUE,
@@ -814,10 +1064,31 @@ cv_ss_svcqr <- function(y,
                         control = list(max_iter = 500L, tol_pri = 1e-4, tol_dual = 1e-3),
                         fold_seed = 1L,
                         verbose = FALSE,
+                        lambda1_scale = c("none", "sqrt_n"),
+                        selection_rule = c("min", "one_se", "smooth_min"),
+                        prediction_method = c("auto", "nearest", "idw", "harmonic", "spline"),
+                        prediction_method_seq = NULL,
+                        prediction_spline_k = NULL,
                         graph_normalized = TRUE,
+                        graph_normalized_seq = NULL,
                         graph_symmetrize = c("union", "mutual"),
-                        graph_sigma = NULL) {
+                        graph_symmetrize_seq = NULL,
+                        graph_sigma = NULL,
+                        graph_sigma_seq = NULL) {
   graph_symmetrize <- match.arg(graph_symmetrize)
+  lambda1_scale <- match.arg(lambda1_scale)
+  selection_rule <- match.arg(selection_rule)
+  prediction_method <- match.arg(prediction_method)
+  allowed_prediction_methods <- c("auto", "nearest", "idw", "harmonic", "spline")
+  if (is.null(prediction_method_seq)) {
+    prediction_method_seq <- prediction_method
+  }
+  if (!is.character(prediction_method_seq) || !length(prediction_method_seq) ||
+      anyNA(prediction_method_seq) ||
+      !all(prediction_method_seq %in% allowed_prediction_methods)) {
+    stop("prediction_method_seq must contain valid prediction methods.", call. = FALSE)
+  }
+  prediction_method_seq <- unique(prediction_method_seq)
   y <- as.numeric(y)
   n <- length(y)
   if (n < 2L || anyNA(y) || any(!is.finite(y))) {
@@ -844,6 +1115,49 @@ cv_ss_svcqr <- function(y,
       anyNA(lambda2_seq) || any(!is.finite(lambda2_seq)) || any(lambda2_seq < 0)) {
     stop("lambda2_seq must contain non-negative finite values.", call. = FALSE)
   }
+  if (lambda1_scale == "sqrt_n") {
+    lambda1_seq <- lambda1_seq * sqrt(n / 120)
+  }
+
+  if (is.null(k_nn_seq)) {
+    k_nn_seq <- k_nn
+  }
+  if (!is.numeric(k_nn_seq) || !length(k_nn_seq) ||
+      anyNA(k_nn_seq) || any(!is.finite(k_nn_seq)) || any(k_nn_seq < 1)) {
+    stop("k_nn_seq must contain positive finite values.", call. = FALSE)
+  }
+  k_nn_seq <- unique(as.integer(k_nn_seq))
+
+  if (is.null(graph_normalized_seq)) {
+    graph_normalized_seq <- graph_normalized
+  }
+  if (!is.logical(graph_normalized_seq) || !length(graph_normalized_seq) ||
+      anyNA(graph_normalized_seq)) {
+    stop("graph_normalized_seq must contain TRUE/FALSE values.", call. = FALSE)
+  }
+  graph_normalized_seq <- unique(graph_normalized_seq)
+
+  if (is.null(graph_symmetrize_seq)) {
+    graph_symmetrize_seq <- graph_symmetrize
+  }
+  if (!all(graph_symmetrize_seq %in% c("union", "mutual"))) {
+    stop("graph_symmetrize_seq must contain 'union' or 'mutual'.", call. = FALSE)
+  }
+  graph_symmetrize_seq <- unique(graph_symmetrize_seq)
+
+  if (is.null(graph_sigma_seq)) {
+    graph_sigma_seq <- list(graph_sigma)
+  } else {
+    graph_sigma_seq <- as.list(graph_sigma_seq)
+  }
+  for (sigma_i in graph_sigma_seq) {
+    if (!is.null(sigma_i)) {
+      .check_nonnegative_scalar(sigma_i, "graph_sigma_seq")
+      if (sigma_i == 0) {
+        stop("graph_sigma_seq values must be positive when supplied.", call. = FALSE)
+      }
+    }
+  }
 
   if (is.null(folds)) {
     folds <- make_spatial_folds(u, K = K_folds, method = "kmeans", seed = fold_seed)
@@ -861,7 +1175,44 @@ cv_ss_svcqr <- function(y,
     }
   }
 
-  fold_weights <- vector("list", length(fold_ids))
+  weight_cache <- new.env(parent = emptyenv())
+  get_fold_weights <- function(f, k_i, normalized_i, sym_i, sigma_i) {
+    if (!is.null(w)) {
+      return(w)
+    }
+    if (!adaptive_weights) {
+      return(rep(1, p))
+    }
+    key <- paste(
+      f, k_i, normalized_i, sym_i,
+      if (is.null(sigma_i)) "NULL" else format(sigma_i, digits = 12),
+      sep = "|"
+    )
+    if (exists(key, envir = weight_cache, inherits = FALSE)) {
+      return(get(key, envir = weight_cache, inherits = FALSE))
+    }
+    idx_tr <- which(folds != fold_ids[f])
+    fit_pilot <- ss_svcqr(
+      y = y[idx_tr],
+      Z = Z[idx_tr, , drop = FALSE],
+      X = X[idx_tr, , drop = FALSE],
+      u = u[idx_tr, , drop = FALSE],
+      tau = tau,
+      lambda1 = if (is.null(lambda1_pilot)) min(lambda1_seq) else lambda1_pilot,
+      lambda2 = if (is.null(lambda2_pilot)) max(lambda2_seq) else lambda2_pilot,
+      k_nn = k_i,
+      w = NULL,
+      control = control,
+      graph_normalized = normalized_i,
+      graph_symmetrize = sym_i,
+      graph_sigma = sigma_i
+    )
+    delta_pilot_norms <- apply(fit_pilot$delta, 2L, function(v) sqrt(sum(v^2)))
+    weights_i <- 1 / (delta_pilot_norms + a_stabilizer)^gamma_power
+    assign(key, weights_i, envir = weight_cache)
+    weights_i
+  }
+
   if (adaptive_weights && is.null(w)) {
     if (is.null(lambda1_pilot)) {
       lambda1_pilot <- min(lambda1_seq)
@@ -882,44 +1233,58 @@ cv_ss_svcqr <- function(y,
     if (verbose) {
       message("Running fold-wise pilot fits for adaptive weights.")
     }
-    for (f in seq_along(fold_ids)) {
-      idx_tr <- which(folds != fold_ids[f])
-      fit_pilot <- ss_svcqr(
-        y = y[idx_tr],
-        Z = Z[idx_tr, , drop = FALSE],
-        X = X[idx_tr, , drop = FALSE],
-        u = u[idx_tr, , drop = FALSE],
-        tau = tau,
-        lambda1 = lambda1_pilot,
-        lambda2 = lambda2_pilot,
-        k_nn = k_nn,
-        w = NULL,
-        control = control,
-        graph_normalized = graph_normalized,
-        graph_symmetrize = graph_symmetrize,
-        graph_sigma = graph_sigma
-      )
-      delta_pilot_norms <- apply(fit_pilot$delta, 2L, function(v) sqrt(sum(v^2)))
-      fold_weights[[f]] <- 1 / (delta_pilot_norms + a_stabilizer)^gamma_power
-    }
-  } else {
-    base_w <- if (is.null(w)) rep(1, p) else w
-    for (f in seq_along(fold_ids)) {
-      fold_weights[[f]] <- base_w
-    }
   }
 
-  grid <- expand.grid(lambda1 = lambda1_seq, lambda2 = lambda2_seq)
+  grid <- expand.grid(
+    lambda1 = lambda1_seq,
+    lambda2 = lambda2_seq,
+    k_nn = k_nn_seq,
+    graph_normalized = graph_normalized_seq,
+    graph_symmetrize = graph_symmetrize_seq,
+    graph_sigma_index = seq_along(graph_sigma_seq),
+    prediction_method = prediction_method_seq,
+    KEEP.OUT.ATTRS = FALSE,
+    stringsAsFactors = FALSE
+  )
+  grid$graph_sigma <- vapply(grid$graph_sigma_index, function(i) {
+    if (is.null(graph_sigma_seq[[i]])) NA_real_ else as.numeric(graph_sigma_seq[[i]])
+  }, numeric(1))
+  grid <- grid[order(
+    grid$k_nn,
+    grid$graph_normalized,
+    grid$graph_symmetrize,
+    grid$graph_sigma_index,
+    grid$lambda2,
+    -grid$lambda1,
+    grid$prediction_method
+  ), , drop = FALSE]
+  rownames(grid) <- NULL
   cv_mean <- rep(NA_real_, nrow(grid))
   cv_sd <- rep(NA_real_, nrow(grid))
+  cv_se <- rep(NA_real_, nrow(grid))
+  cv_n <- rep(0L, nrow(grid))
+  mean_selected_fields <- rep(NA_real_, nrow(grid))
+  convergence_rate <- rep(NA_real_, nrow(grid))
+  start_cache <- new.env(parent = emptyenv())
+  fit_cache <- new.env(parent = emptyenv())
 
   for (g in seq_len(nrow(grid))) {
     l1 <- grid$lambda1[g]
     l2 <- grid$lambda2[g]
+    k_g <- grid$k_nn[g]
+    normalized_g <- grid$graph_normalized[g]
+    sym_g <- grid$graph_symmetrize[g]
+    sigma_g <- graph_sigma_seq[[grid$graph_sigma_index[g]]]
+    pred_method_g <- grid$prediction_method[g]
     if (verbose) {
-      message("CV grid ", g, "/", nrow(grid), ": lambda1=", l1, ", lambda2=", l2)
+      message("CV grid ", g, "/", nrow(grid), ": lambda1=", l1,
+              ", lambda2=", l2, ", k_nn=", k_g,
+              ", normalized=", normalized_g, ", symmetrize=", sym_g,
+              ", prediction=", pred_method_g)
     }
     fold_losses <- rep(NA_real_, length(fold_ids))
+    fold_selected <- rep(NA_real_, length(fold_ids))
+    fold_converged <- rep(NA_real_, length(fold_ids))
 
     for (f in seq_along(fold_ids)) {
       idx_val <- which(folds == fold_ids[f])
@@ -927,37 +1292,97 @@ cv_ss_svcqr <- function(y,
       if (length(idx_tr) <= ncol(Z) + ncol(X)) {
         next
       }
-
-      fit_cv <- ss_svcqr(
-        y = y[idx_tr],
-        Z = Z[idx_tr, , drop = FALSE],
-        X = X[idx_tr, , drop = FALSE],
-        u = u[idx_tr, , drop = FALSE],
-        tau = tau,
-        lambda1 = l1,
-        lambda2 = l2,
-        k_nn = k_nn,
-        w = fold_weights[[f]],
-        control = control,
-        graph_normalized = graph_normalized,
-        graph_symmetrize = graph_symmetrize,
-        graph_sigma = graph_sigma
+      cache_key <- paste(
+        f, k_g, normalized_g, sym_g,
+        if (is.null(sigma_g)) "NULL" else format(sigma_g, digits = 12),
+        l2,
+        sep = "|"
       )
+      fit_key <- paste(cache_key, l1, sep = "|")
+      start_fit <- if (exists(cache_key, envir = start_cache, inherits = FALSE)) {
+        get(cache_key, envir = start_cache, inherits = FALSE)
+      } else {
+        NULL
+      }
+
+      if (exists(fit_key, envir = fit_cache, inherits = FALSE)) {
+        fit_cv <- get(fit_key, envir = fit_cache, inherits = FALSE)
+      } else {
+        fit_cv <- ss_svcqr(
+          y = y[idx_tr],
+          Z = Z[idx_tr, , drop = FALSE],
+          X = X[idx_tr, , drop = FALSE],
+          u = u[idx_tr, , drop = FALSE],
+          tau = tau,
+          lambda1 = l1,
+          lambda2 = l2,
+          k_nn = k_g,
+          w = get_fold_weights(f, k_g, normalized_g, sym_g, sigma_g),
+          control = control,
+          start = start_fit,
+          graph_normalized = normalized_g,
+          graph_symmetrize = sym_g,
+          graph_sigma = sigma_g
+        )
+        assign(cache_key, fit_cv, envir = start_cache)
+        assign(fit_key, fit_cv, envir = fit_cache)
+      }
 
       qhat <- predict(
         fit_cv,
         Znew = Z[idx_val, , drop = FALSE],
         Xnew = X[idx_val, , drop = FALSE],
-        unew = u[idx_val, , drop = FALSE]
+        unew = u[idx_val, , drop = FALSE],
+        k = min(k_g, length(idx_tr)),
+        method = pred_method_g,
+        spline_k = prediction_spline_k
       )
       fold_losses[f] <- mean(check_loss_vec(y[idx_val] - qhat, tau))
+      fold_selected[f] <- sum(apply(fit_cv$delta, 2L, function(v) sqrt(sum(v^2))) > 1e-6)
+      fold_converged[f] <- as.numeric(fit_cv$converged)
     }
 
     cv_mean[g] <- mean(fold_losses, na.rm = TRUE)
     cv_sd[g] <- stats::sd(fold_losses, na.rm = TRUE)
+    cv_n[g] <- sum(is.finite(fold_losses))
+    cv_se[g] <- if (cv_n[g] > 0L) cv_sd[g] / sqrt(cv_n[g]) else NA_real_
+    mean_selected_fields[g] <- mean(fold_selected, na.rm = TRUE)
+    convergence_rate[g] <- mean(fold_converged, na.rm = TRUE)
   }
 
-  best_idx <- which.min(cv_mean)
+  min_idx <- which.min(cv_mean)
+  if (selection_rule == "smooth_min" && is.finite(cv_se[min_idx])) {
+    same_fit <- which(
+      grid$lambda1 == grid$lambda1[min_idx] &
+        grid$lambda2 == grid$lambda2[min_idx] &
+        grid$k_nn == grid$k_nn[min_idx] &
+        grid$graph_normalized == grid$graph_normalized[min_idx] &
+        grid$graph_symmetrize == grid$graph_symmetrize[min_idx] &
+        grid$graph_sigma_index == grid$graph_sigma_index[min_idx]
+    )
+    threshold <- cv_mean[min_idx] + cv_se[min_idx]
+    eligible <- same_fit[cv_mean[same_fit] <= threshold]
+    smooth_eligible <- eligible[grid$prediction_method[eligible] %in% c("harmonic", "spline")]
+    best_idx <- if (length(smooth_eligible)) {
+      smooth_eligible[order(cv_mean[smooth_eligible], grid$prediction_method[smooth_eligible])][1L]
+    } else {
+      min_idx
+    }
+  } else if (selection_rule == "one_se" && is.finite(cv_se[min_idx])) {
+    threshold <- cv_mean[min_idx] + cv_se[min_idx]
+    eligible <- which(cv_mean <= threshold)
+    best_idx <- eligible[order(
+      mean_selected_fields[eligible],
+      -grid$lambda1[eligible],
+      -grid$lambda2[eligible],
+      -grid$k_nn[eligible],
+      !grid$graph_normalized[eligible],
+      grid$prediction_method[eligible]
+    )][1L]
+  } else {
+    best_idx <- min_idx
+  }
+  best_sigma <- graph_sigma_seq[[grid$graph_sigma_index[best_idx]]]
   returned_weights <- if (!is.null(w)) {
     w
   } else if (adaptive_weights) {
@@ -965,10 +1390,10 @@ cv_ss_svcqr <- function(y,
       y = y, Z = Z, X = X, u = u, tau = tau,
       lambda1 = if (is.null(lambda1_pilot)) min(lambda1_seq) else lambda1_pilot,
       lambda2 = if (is.null(lambda2_pilot)) max(lambda2_seq) else lambda2_pilot,
-      k_nn = k_nn, w = NULL, control = control,
-      graph_normalized = graph_normalized,
-      graph_symmetrize = graph_symmetrize,
-      graph_sigma = graph_sigma
+      k_nn = grid$k_nn[best_idx], w = NULL, control = control,
+      graph_normalized = grid$graph_normalized[best_idx],
+      graph_symmetrize = grid$graph_symmetrize[best_idx],
+      graph_sigma = best_sigma
     )
     delta_pilot_norms <- apply(fit_pilot$delta, 2L, function(v) sqrt(sum(v^2)))
     1 / (delta_pilot_norms + a_stabilizer)^gamma_power
@@ -979,15 +1404,43 @@ cv_ss_svcqr <- function(y,
     grid = grid,
     cv_mean = cv_mean,
     cv_sd = cv_sd,
+    cv_se = cv_se,
+    cv_n = cv_n,
+    mean_selected_fields = mean_selected_fields,
+    convergence_rate = convergence_rate,
     best = list(
       lambda1 = grid$lambda1[best_idx],
       lambda2 = grid$lambda2[best_idx],
+      k_nn = grid$k_nn[best_idx],
+      graph_normalized = grid$graph_normalized[best_idx],
+      graph_symmetrize = grid$graph_symmetrize[best_idx],
+      graph_sigma = best_sigma,
+      prediction_method = grid$prediction_method[best_idx],
       cv_mean = cv_mean[best_idx],
-      cv_sd = cv_sd[best_idx]
+      cv_sd = cv_sd[best_idx],
+      cv_se = cv_se[best_idx],
+      selected_by = selection_rule
+    ),
+    min = list(
+      lambda1 = grid$lambda1[min_idx],
+      lambda2 = grid$lambda2[min_idx],
+      k_nn = grid$k_nn[min_idx],
+      graph_normalized = grid$graph_normalized[min_idx],
+      graph_symmetrize = grid$graph_symmetrize[min_idx],
+      graph_sigma = graph_sigma_seq[[grid$graph_sigma_index[min_idx]]],
+      prediction_method = grid$prediction_method[min_idx],
+      cv_mean = cv_mean[min_idx],
+      cv_sd = cv_sd[min_idx],
+      cv_se = cv_se[min_idx]
     ),
     folds = folds,
     weights = returned_weights,
-    tau = tau
+    tau = tau,
+    lambda1_scale = lambda1_scale,
+    selection_rule = selection_rule,
+    prediction_method = prediction_method,
+    prediction_method_seq = prediction_method_seq,
+    prediction_spline_k = prediction_spline_k
   )
   class(out) <- "sssvcqr_cv"
   out
@@ -998,6 +1451,11 @@ print.sssvcqr_cv <- function(x, ...) {
   cat("  tau =", x$tau, "\n")
   cat("  best lambda1 =", x$best$lambda1, "\n")
   cat("  best lambda2 =", x$best$lambda2, "\n")
+  cat("  best k_nn =", x$best$k_nn, "\n")
+  cat("  best graph =", x$best$graph_symmetrize,
+      " normalized =", x$best$graph_normalized, "\n")
+  cat("  best prediction method =", x$best$prediction_method, "\n")
+  cat("  selection rule =", x$selection_rule, "\n")
   cat("  best mean check loss =", x$best$cv_mean, "\n")
   invisible(x)
 }
@@ -1036,7 +1494,22 @@ kkt_sssvcqr <- function(y,
   X_betaG <- as.numeric(X %*% fit$beta_G)
   Xdelta <- rowSums(X * fit$delta)
   r <- y - Z_alpha - X_betaG - Xdelta
-  psi <- tau - as.numeric(r < 0)
+  s_check <- if (!is.null(fit$admm_residual)) as.numeric(fit$admm_residual) else r
+  residual_feasibility <- max(abs(r - s_check))
+
+  has_dual <- is.list(fit$dual) &&
+    !is.null(fit$dual$residual) &&
+    !is.null(fit$dual$group) &&
+    !is.null(fit$dual$rho_s) &&
+    !is.null(fit$dual$rho_z)
+
+  if (has_dual) {
+    psi <- fit$dual$rho_s * as.numeric(fit$dual$residual)
+    group_dual <- fit$dual$rho_z * as.matrix(fit$dual$group)
+  } else {
+    psi <- tau - as.numeric(r < 0)
+    group_dual <- matrix(0, nrow = n, ncol = p)
+  }
 
   g_alpha <- if (q > 0L) crossprod(Z, psi) else 0
   g_betaG <- crossprod(X, psi)
@@ -1045,21 +1518,37 @@ kkt_sssvcqr <- function(y,
 
   delta_norm <- apply(fit$delta, 2L, function(v) sqrt(sum(v^2)))
   group_stationarity <- rep(NA_real_, p)
+  group_subgradient <- rep(NA_real_, p)
   group_margin <- rep(NA_real_, p)
   C_center <- .make_constraint_matrix(D_vec, components_list)
   centering_residual <- as.matrix(Matrix::t(C_center) %*% fit$delta)
   centering_violation <- apply(abs(centering_residual), 2L, max)
 
+  check_subgradient_violation <- rep(0, n)
+  positive <- s_check > 1e-8
+  negative <- s_check < -1e-8
+  zero <- !(positive | negative)
+  check_subgradient_violation[positive] <- abs(psi[positive] - tau)
+  check_subgradient_violation[negative] <- abs(psi[negative] - (tau - 1))
+  check_subgradient_violation[zero] <- pmax(
+    0,
+    psi[zero] - tau,
+    tau - 1 - psi[zero]
+  )
+
   for (j in seq_len(p)) {
-    g_j <- X[, j] * psi + 2 * lambda2 * as.vector(L_sym %*% fit$delta[, j])
-    g_tilde_j <- project_D_centered(g_j, D_vec, components_list)
+    g_j <- -X[, j] * psi +
+      2 * lambda2 * as.vector(L_sym %*% fit$delta[, j]) +
+      group_dual[, j]
+    g_tilde_j <- .remove_constraint_normal(g_j, C_center)
 
     dj_norm <- delta_norm[j]
+    group_stationarity[j] <- sqrt(sum(g_tilde_j^2))
     if (dj_norm > 1e-10) {
       target <- lambda1 * w[j] * fit$delta[, j] / dj_norm
-      group_stationarity[j] <- sqrt(sum((g_tilde_j - target)^2))
+      group_subgradient[j] <- sqrt(sum((group_dual[, j] - target)^2))
     } else {
-      gnorm <- sqrt(sum(g_tilde_j^2))
+      gnorm <- sqrt(sum(group_dual[, j]^2))
       group_margin[j] <- max(0, gnorm - lambda1 * w[j])
     }
   }
@@ -1068,15 +1557,23 @@ kkt_sssvcqr <- function(y,
     grad_alpha_norm = grad_alpha_norm,
     grad_betaG_norm = grad_betaG_norm,
     group_stationarity = group_stationarity,
+    group_subgradient = group_subgradient,
     group_margin = group_margin,
+    check_subgradient_violation = check_subgradient_violation,
+    max_check_subgradient_violation = max(check_subgradient_violation),
+    max_residual_feasibility = residual_feasibility,
     centering_violation = centering_violation,
     max_centering_violation = max(centering_violation),
     delta_norm = delta_norm,
+    uses_admm_dual = has_dual,
     max_violation = max(c(
       grad_alpha_norm,
       grad_betaG_norm,
       ifelse(is.na(group_stationarity), 0, group_stationarity),
+      ifelse(is.na(group_subgradient), 0, group_subgradient),
       ifelse(is.na(group_margin), 0, group_margin),
+      check_subgradient_violation,
+      residual_feasibility,
       centering_violation
     ))
   )

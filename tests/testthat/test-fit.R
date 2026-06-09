@@ -103,9 +103,13 @@ test_that("ss_svcqr fits and predicts on a small synthetic data set", {
 
   png_file <- tempfile(fileext = ".png")
   grDevices::png(png_file)
+  old_mar <- graphics::par("mar")
+  old_xpd <- graphics::par("xpd")
   expect_invisible(plot(fit, type = "deviation", index = 1))
   expect_invisible(plot(fit, type = "coefficient", index = 1))
   expect_invisible(plot(fit, type = "residual"))
+  expect_equal(graphics::par("mar"), old_mar)
+  expect_equal(graphics::par("xpd"), old_xpd)
   expect_invisible(plot(fit, type = "convergence"))
   grDevices::dev.off()
 })
@@ -136,6 +140,30 @@ test_that("prediction validates training, new-location, and invalid inputs", {
     )),
     4
   )
+  expect_equal(
+    length(predict(
+      fit,
+      Znew = dat$Z[1:4, , drop = FALSE],
+      Xnew = dat$X[1:4, , drop = FALSE],
+      unew = dat$u[1:4, , drop = FALSE],
+      k = 4,
+      method = "harmonic"
+    )),
+    4
+  )
+  if (requireNamespace("mgcv", quietly = TRUE)) {
+    expect_equal(
+      length(predict(
+        fit,
+        Znew = dat$Z[1:4, , drop = FALSE],
+        Xnew = dat$X[1:4, , drop = FALSE],
+        unew = dat$u[1:4, , drop = FALSE],
+        method = "spline",
+        spline_k = 5
+      )),
+      4
+    )
+  }
   expect_error(predict(fit, Xnew = dat$X[1:4, 1, drop = FALSE]),
     "Xnew must have")
   expect_error(predict(fit, Xnew = dat$X[1:4, , drop = FALSE]),
@@ -168,6 +196,27 @@ test_that("KKT diagnostics report small centering violation", {
 
   expect_length(diag$centering_violation, ncol(dat$X))
   expect_lt(diag$max_centering_violation, 1e-8)
+})
+
+test_that("KKT diagnostics use ADMM dual certificates", {
+  dat <- simulate_sssvcqr_data(n = 32, q = 1, p = 2, seed = 31)
+
+  fit <- ss_svcqr(
+    y = dat$y,
+    Z = dat$Z,
+    X = dat$X,
+    u = dat$u,
+    tau = 0.5,
+    lambda1 = 2,
+    lambda2 = 1,
+    k_nn = 5,
+    control = list(max_iter = 300, tol_pri = 1e-5, tol_dual = 1e-4,
+                   warn_nonconvergence = FALSE)
+  )
+  diag <- kkt_sssvcqr(dat$y, dat$Z, dat$X, fit)
+
+  expect_true(diag$uses_admm_dual)
+  expect_lt(diag$max_violation, 1e-2)
 })
 
 test_that("large sparsity penalty shrinks deviation fields to zero", {
@@ -208,7 +257,88 @@ test_that("blocked cross-validation returns a best parameter pair", {
   expect_s3_class(cv, "sssvcqr_cv")
   expect_true(cv$best$lambda1 %in% c(1, 2))
   expect_true(cv$best$lambda2 %in% c(0.5, 1))
+  expect_equal(cv$best$k_nn, 10L)
   expect_true(is.finite(cv$best$cv_mean))
+})
+
+test_that("blocked cross-validation supports one-SE graph tuning and harmonic prediction", {
+  dat <- simulate_sssvcqr_data(n = 32, q = 1, p = 2, seed = 71)
+
+  cv <- suppressWarnings(cv_ss_svcqr(
+    y = dat$y,
+    Z = dat$Z,
+    X = dat$X,
+    u = dat$u,
+    tau = 0.5,
+    lambda1_seq = c(1, 2),
+    lambda2_seq = c(0.5, 1),
+    k_nn_seq = c(4, 5),
+    K_folds = 2,
+    adaptive_weights = FALSE,
+    selection_rule = "one_se",
+    prediction_method = "harmonic",
+    graph_normalized_seq = c(TRUE, FALSE),
+    control = list(max_iter = 8, warn_nonconvergence = FALSE)
+  ))
+
+  expect_s3_class(cv, "sssvcqr_cv")
+  expect_true(cv$best$k_nn %in% c(4L, 5L))
+  expect_true(cv$best$graph_normalized %in% c(TRUE, FALSE))
+  expect_identical(cv$selection_rule, "one_se")
+  expect_identical(cv$prediction_method, "harmonic")
+  expect_equal(nrow(cv$grid), 16L)
+  expect_true(all(is.finite(cv$cv_mean)))
+})
+
+test_that("blocked cross-validation supports spline prediction", {
+  testthat::skip_if_not_installed("mgcv")
+  dat <- simulate_sssvcqr_data(n = 32, q = 1, p = 2, seed = 72)
+
+  cv <- suppressWarnings(cv_ss_svcqr(
+    y = dat$y,
+    Z = dat$Z,
+    X = dat$X,
+    u = dat$u,
+    tau = 0.5,
+    lambda1_seq = c(1),
+    lambda2_seq = c(0.5),
+    k_nn_seq = c(4),
+    K_folds = 2,
+    adaptive_weights = FALSE,
+    prediction_method = "spline",
+    prediction_spline_k = 5,
+    control = list(max_iter = 8, warn_nonconvergence = FALSE)
+  ))
+
+  expect_s3_class(cv, "sssvcqr_cv")
+  expect_identical(cv$prediction_method, "spline")
+  expect_true(all(is.finite(cv$cv_mean)))
+})
+
+test_that("blocked cross-validation can tune prediction methods", {
+  dat <- simulate_sssvcqr_data(n = 32, q = 1, p = 2, seed = 73)
+
+  cv <- suppressWarnings(cv_ss_svcqr(
+    y = dat$y,
+    Z = dat$Z,
+    X = dat$X,
+    u = dat$u,
+    tau = 0.5,
+    lambda1_seq = c(1),
+    lambda2_seq = c(0.5),
+    k_nn_seq = c(4),
+    K_folds = 2,
+    adaptive_weights = FALSE,
+    selection_rule = "smooth_min",
+    prediction_method_seq = c("idw", "harmonic"),
+    control = list(max_iter = 8, warn_nonconvergence = FALSE)
+  ))
+
+  expect_s3_class(cv, "sssvcqr_cv")
+  expect_true(cv$best$prediction_method %in% c("idw", "harmonic"))
+  expect_identical(cv$selection_rule, "smooth_min")
+  expect_equal(nrow(cv$grid), 2L)
+  expect_true(all(is.finite(cv$cv_mean)))
 })
 
 test_that("adaptive blocked cross-validation runs without validation leakage", {
