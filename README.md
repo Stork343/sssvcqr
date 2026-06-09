@@ -1,123 +1,155 @@
 # sssvcqr
 
-`sssvcqr` implements sparse-smooth spatially varying coefficient quantile
-regression (SS-SVCQR). The model decomposes each candidate spatial coefficient
-into a global baseline and a location-specific deviation, selects global versus
-local effects with a group penalty, and smooths local deviations with a graph
-Laplacian over observed spatial locations.
+<!-- badges: start -->
+[![R-CMD-check](https://github.com/Stork343/sssvcqr/actions/workflows/R-CMD-check.yaml/badge.svg)](https://github.com/Stork343/sssvcqr/actions/workflows/R-CMD-check.yaml)
+[![Lifecycle: stable](https://img.shields.io/badge/lifecycle-stable-brightgreen.svg)](https://lifecycle.r-lib.org/articles/stages.html#stable)
+[![License: GPL v3](https://img.shields.io/badge/License-GPL_v3-blue.svg)](https://www.gnu.org/licenses/gpl-3.0)
+<!-- badges: end -->
 
-This package is an initial research-software version of the code used for the
-paper *Sparse-Smooth Spatially Varying Coefficient Quantile Regression*.
+**Sparse-Smooth Spatially Varying Coefficient Quantile Regression in R.**
+`sssvcqr` fits a convex global–local quantile regression model that
+decomposes each candidate spatial coefficient into a global baseline and a
+location-specific deviation, selects global versus local effects with a
+group penalty, and smooths the surviving deviations with a graph Laplacian
+over a $k$-nearest-neighbor proximity graph.
+
+<p align="center">
+  <img src="man/figures/README-lucas-all-coefficients.png" width="100%"
+       alt="SS-SVCQR local coefficient surfaces for six candidate effects in the full Lucas County housing sample." />
+</p>
+
+The figure above is reproduced by the replication script: each panel maps
+one local hedonic effect (age, log living area, log lot size, rooms,
+bedrooms, garage area) at the median quantile, anchored on Lucas County,
+Ohio. Age has by far the largest spatial heterogeneity; the other effects
+are nearly globally constant.
 
 ## Installation
 
-From the package directory:
-
-```sh
-R CMD INSTALL .
-```
-
-Or from the `extend/` directory:
-
-```sh
-R CMD INSTALL sssvcqr
-```
-
-From GitHub:
-
 ```r
-install.packages("remotes")
+# Stable release from CRAN
+install.packages("sssvcqr")
+
+# Or, development version from GitHub
 remotes::install_github("Stork343/sssvcqr")
 ```
 
-## Quick Start
+## Sixty-second example
 
 ```r
-library(sssvcqr)
+library("sssvcqr")
 
-dat <- simulate_sssvcqr_data(n = 120, q = 2, p = 3, seed = 1)
-dat$active
+# Synthetic data with known active set: x1 and x3 are spatial, x2 is global.
+dat <- simulate_sssvcqr_data(n = 120, q = 2, p = 3, seed = 20260505)
 
+# Fit at the median quantile.
 fit <- ss_svcqr(
-  y = dat$y,
-  Z = dat$Z,
-  X = dat$X,
-  u = dat$u,
-  tau = 0.5,
-  lambda1 = 5,
-  lambda2 = 0.1,
-  k_nn = 8,
+  y = dat$y, Z = dat$Z, X = dat$X, u = dat$u,
+  tau = 0.5, lambda1 = 5, lambda2 = 0.1, k_nn = 8,
   control = list(max_iter = 180, warn_nonconvergence = FALSE)
 )
 
-fit
 summary(fit)
-selection_recovery_table(fit, dat)
-head(predict(fit))
+#> Sparse-smooth SVC quantile regression summary
+#>   n = 120  q = 2  p = 3  tau = 0.5
+#>   lambda1 = 5  lambda2 = 0.1
+#>   iterations = 77  converged = TRUE
+#>
+#> alpha:
+#> [1] 1.0826 0.8039
+#> beta_G:
+#> [1] 1.3700 0.9479 0.2285
+#> delta L2 norms:
+#> [1] 1.0598 0.0000 1.1764       # <- x2 correctly selected as global
 ```
 
-Spatially blocked cross-validation:
+The estimated deviation L2 norms are the visual signature of
+global-versus-local selection: the second one is *exactly* zero, while the
+first and third reflect the recovered spatial structure.
+
+<p align="center">
+  <img src="man/figures/README-synthetic-recovery.png" width="80%"
+       alt="Truth versus SS-SVCQR estimate of the three candidate deviation fields on the synthetic example." />
+</p>
+
+## Main functions
+
+| Function | Purpose |
+| --- | --- |
+| `ss_svcqr()` | Fit SS-SVCQR by ADMM at a fixed quantile level. |
+| `cv_ss_svcqr()` | Tune `lambda1`, `lambda2` by spatially blocked cross-validation. |
+| `predict.sssvcqr()` | Predict fitted quantiles or local coefficient surfaces. |
+| `plot.sssvcqr()` | Map deviations, local coefficients, residuals, or convergence traces. |
+| `build_graph_laplacian()` | Sparse `k`-nearest-neighbor graph and Laplacian. |
+| `make_spatial_folds()` | Spatially coherent CV folds. |
+| `simulate_sssvcqr_data()` | Synthetic data with known truth. |
+| `selection_recovery_table()` | Compare known truth with estimated active set. |
+| `kkt_sssvcqr()` | First-order KKT diagnostics for a fitted model. |
+
+## Vignettes and documentation
+
+- `vignette("sssvcqr-introduction")` — full synthetic walkthrough (fit,
+  plot, predict, CV, diagnostics).
+- `vignette("lucas-county-example")` — case study on the bundled Lucas
+  County subset.
+- Function reference and articles: see the package help pages
+  (`?ss_svcqr`, `?cv_ss_svcqr`, ...) and the vignettes listed above.
+
+## Related R workflows
+
+`sssvcqr` is for users who need *all three* of the following in one
+fitted object: conditional quantile regression, spatially varying
+coefficient surfaces over observed locations, and exact global-versus-local
+selection of complete candidate coefficient surfaces.
+
+| Adjacent package | Strength | What it does *not* do |
+| --- | --- | --- |
+| [`quantreg`](https://CRAN.R-project.org/package=quantreg) | Global quantile regression and inference. | No spatial coefficient fields or selection. |
+| [`GWmodel`](https://CRAN.R-project.org/package=GWmodel) | Geographically weighted mean regression. | Mean-loss focus, no exact zero selection. |
+| [`qgam`](https://CRAN.R-project.org/package=qgam) | Smooth additive quantile regression. | Smooth additive terms, not graph-smoothed surfaces with exact zero selection. |
+| [`mgcv`](https://CRAN.R-project.org/package=mgcv) | Smooth conditional mean models. | Mean-focused; no quantile-loss SS-SVCQR target. |
+
+## Replication and JSS materials
+
+The repository includes a top-level `replication/` directory for the JSS
+software-paper workflow:
 
 ```r
-cv <- cv_ss_svcqr(
-  y = dat$y,
-  Z = dat$Z,
-  X = dat$X,
-  u = dat$u,
-  tau = 0.5,
-  lambda1_seq = c(1, 2),
-  lambda2_seq = c(0.5, 1),
-  K_folds = 3,
-  control = list(max_iter = 50, warn_nonconvergence = FALSE)
-)
-
-cv$best
+source("replication/code.R")
 ```
 
-## Main Functions
+regenerates the synthetic example, blocked-CV results, software-comparison
+tables, the full-sample Lucas County case study and its multi-quantile
+comparison, plus a session log under `replication/output/`. The fast mode
+(`SSSVCQR_FAST_REPLICATION=true`) skips the full Lucas fit; the default
+mode reproduces the entire manuscript.
 
-- `ss_svcqr()`: fit SS-SVCQR by ADMM.
-- `predict.sssvcqr()`: predict fitted quantiles at training or new locations.
-- `cv_ss_svcqr()`: tune penalties by spatially blocked cross-validation.
-- `build_graph_laplacian()`: construct a weighted k-nearest-neighbor graph and Laplacian.
-- `simulate_sssvcqr_data()`: generate synthetic examples for testing and tutorials.
-- `selection_recovery_table()`: compare true and estimated deviation-field selection in synthetic examples.
-- `kkt_sssvcqr()`: compute first-order diagnostic quantities for a fitted model.
+## Citation
 
-## Prior Art and Scope
+If you use `sssvcqr` in published work, please cite both the methodological
+article and the software:
 
-`sssvcqr` is intended for users who need all three of the following in one
-workflow:
+> Hou, J., Meng, T., Tian, M., Pan, J., & Härdle, W. K. (2026).
+> Sparse-smooth spatially varying coefficient quantile regression.
+> *Spatial Statistics*, **74**, 100983.
+> <https://doi.org/10.1016/j.spasta.2026.100983>
 
-- conditional quantile regression;
-- spatially varying coefficient surfaces over observed locations; and
-- exact global-versus-local selection of complete candidate coefficient
-  surfaces.
+> Hou, J., Meng, T., Tian, M., Pan, J., & Härdle, W. K. (2026).
+> *sssvcqr: Sparse-Smooth Spatially Varying Coefficient Quantile
+> Regression.* R package version 0.0.5.
+> <https://github.com/Stork343/sssvcqr>
 
-Related R workflows cover adjacent tasks. `quantreg` provides global quantile
-regression, `GWmodel` provides geographically weighted mean-regression tools,
-`qgam` provides additive quantile GAMs, and `mgcv` provides a broad smooth
-modeling framework. These packages are mature and should be preferred when
-their model class matches the analysis goal. `sssvcqr` fills a narrower gap:
-graph-smoothed local coefficient deviations with group-sparse selection under
-quantile loss.
+A `CITATION` file is shipped with the package: run `citation("sssvcqr")`
+for the canonical entries.
 
 ## Lifecycle
 
-This package is in an initially stable research-software state. The exported
-API is small, documented, and covered by unit and numerical tests, but future
-releases may add a formula interface, compiled linear algebra kernels,
-uncertainty summaries, and grid-prediction helpers in response to reviewer and
-user feedback.
+This package is in an active research-software state. The exported API is
+small, documented, and covered by unit and numerical tests. Future releases
+may add a formula interface, compiled linear algebra kernels, uncertainty
+summaries, and grid-prediction helpers in response to user and reviewer
+feedback.
 
-## Release Status
+## License
 
-This is a research-software package prepared for journal submission. The public
-repository is available at <https://github.com/Stork343/sssvcqr>. The current
-local submission candidate declares package version `0.0.3`. The previous
-public archive is release `v0.0.2` with Zenodo DOI
-<https://doi.org/10.5281/zenodo.20048828>; that archive does not include the
-latest local submission-candidate changes. A new GitHub release and Zenodo DOI
-should be created after final review. The repository includes a GitHub Actions
-R CMD check workflow, package vignettes, root-level replication materials, a
-JOSS paper draft, and a small Lucas County example data set.
+GPL (>= 3). See the `LICENSE` file shipped with the package.

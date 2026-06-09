@@ -8,7 +8,7 @@ deviations, with a group penalty selecting deviations that should be zero.
 }
 \usage{
 ss_svcqr(y, Z, X, u, tau = 0.5, lambda1, lambda2, k_nn = 10L,
-  w = NULL, control = list(), graph_normalized = TRUE,
+  w = NULL, control = list(), start = NULL, graph_normalized = TRUE,
   graph_symmetrize = c("union", "mutual"), graph_sigma = NULL)
 }
 \arguments{
@@ -25,6 +25,9 @@ ss_svcqr(y, Z, X, u, tau = 0.5, lambda1, lambda2, k_nn = 10L,
 \code{tol_dual}, \code{rho_s}, \code{rho_z}, \code{ridge}, and
 \code{warn_nonconvergence}. Set \code{verbose = TRUE} to print residual
 summaries during fitting.}
+\item{start}{Optional warm-start list or fitted \code{sssvcqr} object with
+compatible coefficients, deviation fields, residual variables, and dual
+variables.}
 \item{graph_normalized}{Use the normalized graph Laplacian if \code{TRUE}.}
 \item{graph_symmetrize}{How to symmetrize the directed k-nearest-neighbor graph.}
 \item{graph_sigma}{Optional Gaussian kernel bandwidth.}

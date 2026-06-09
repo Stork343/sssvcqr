@@ -2,9 +2,10 @@
 \alias{plot.sssvcqr}
 \title{Plot an SS-SVCQR fit}
 \description{
-Displays spatial deviation maps, local coefficient maps, residual maps, or ADMM
-convergence traces for a fitted SS-SVCQR model. Spatial maps use a diverging
-blue-white-red scale with a numeric colorbar.
+Displays spatial deviation surfaces, local coefficient surfaces, residual
+surfaces, or ADMM convergence traces for a fitted SS-SVCQR model. Spatial maps
+use inverse-distance interpolation on the first two coordinate columns, with
+observed locations overlaid and a diverging numeric colorbar.
 }
 \usage{
 \method{plot}{sssvcqr}(x, type = c("deviation", "coefficient", "residual",
@@ -26,19 +27,18 @@ coefficient plots. It is ignored for residual and convergence plots.}
 For spatial plot types, the horizontal and vertical axes are the first two
 columns of \code{x$u}. These are the coordinates supplied to
 \code{\link{ss_svcqr}} when the model was fitted, so they may be raw coordinates
-or scaled coordinates depending on the user's input. Blue colors represent
-smaller values, white colors are near the middle of the displayed range, and
-red colors represent larger values. The colorbar reports the numeric scale for
-the plotted quantity. The convergence plot keeps a line legend for the four
-ADMM residual traces instead of a colorbar.
+or scaled coordinates depending on the user's input. The fitted quantity is
+rendered as a gridded surface for readability, with observed locations overlaid
+as small reference marks. Blue colors represent smaller values, white colors
+are near the middle of the displayed range, and red colors represent larger
+values. The colorbar reports the numeric scale for the plotted quantity. The
+convergence plot keeps a line legend for the four ADMM residual traces instead
+of a colorbar.
 }
 \examples{
-dat <- simulate_sssvcqr_data(n = 30, q = 1, p = 3, seed = 2)
+dat <- simulate_sssvcqr_data(n = 20, q = 1, p = 2, seed = 2)
 fit <- ss_svcqr(dat$y, dat$Z, dat$X, dat$u,
-  lambda1 = 5, lambda2 = 0.1, k_nn = 5,
-  control = list(max_iter = 20, warn_nonconvergence = FALSE))
+  lambda1 = 5, lambda2 = 0.1, k_nn = 4,
+  control = list(max_iter = 10, warn_nonconvergence = FALSE))
 plot(fit, type = "deviation", index = 1)
-plot(fit, type = "coefficient", index = 1)
-plot(fit, type = "residual")
-plot(fit, type = "convergence")
 }
