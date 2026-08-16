@@ -121,3 +121,20 @@ latest local submission-candidate changes. A new GitHub release and Zenodo DOI
 should be created after final review. The repository includes a GitHub Actions
 R CMD check workflow, package vignettes, root-level replication materials, a
 JOSS paper draft, and a small Lucas County example data set.
+## Citation
+
+If you use `sssvcqr` in published work, please cite the methodological
+article:
+
+> Hou, J., Meng, T., Tian, M., Pan, J., & Härdle, W. K. (2026).
+> Sparse-smooth spatially varying coefficient quantile regression.
+> *Spatial Statistics*, **74**, 100983.
+> <https://doi.org/10.1016/j.spasta.2026.100983>
+
+and the software package:
+
+> Hou, J., Meng, T., Tian, M., Pan, J., & Härdle, W. K. (2026).
+> *sssvcqr: Sparse-Smooth Spatially Varying Coefficient Quantile Regression.*
+> R package version 0.0.5. <https://github.com/Stork343/sssvcqr>
+
+Run `citation("sssvcqr")` for the canonical package citation entries.
